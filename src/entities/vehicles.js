@@ -112,8 +112,11 @@ export class VehicleManager {
     v.group.traverse(o=>{ if(o.isMesh) { o.geometry.dispose(); o.material.dispose(); } });
     return true;
   }
-  serialize() { return this.vehicles.map(v=>({uid:v.networkId,type:v.type,pos:v.group.position.toArray(),rotation:v.group.rotation.y,
-    vx:v.vx,vz:v.vz, ...(v.slots ? {slots:v.slots} : {}), ...(v.type === 'powered' ? {fuel:v.fuel} : {}), ...(v.type !== 'boat' ? {nodeX:v.nodeX,nodeZ:v.nodeZ,target:v.target,progress:v.progress,travel:v.travel,cartSpeed:v.cartSpeed} : {})})); }
+  serializeOne(v) {
+    return {uid:v.networkId,type:v.type,pos:v.group.position.toArray(),rotation:v.group.rotation.y,
+      vx:v.vx,vz:v.vz, ...(v.slots ? {slots:v.slots} : {}), ...(v.type === 'powered' ? {fuel:v.fuel} : {}), ...(v.type !== 'boat' ? {nodeX:v.nodeX,nodeZ:v.nodeZ,target:v.target,progress:v.progress,travel:v.travel,cartSpeed:v.cartSpeed} : {})};
+  }
+  serialize() { return this.vehicles.map(v=>this.serializeOne(v)); }
   applyNetworkSnapshot(snapshot) {
     if (!Array.isArray(snapshot)) return;
     const items = snapshot.map(entry => entry?.vehicle).filter(Boolean);

@@ -343,8 +343,11 @@ export class FirstPersonArm {
   }
 
   update(dt, playerMoving, leftDown, eatingProgress = 0) {
-    this.camera.aspect = this.worldCamera.aspect;
-    this.camera.updateProjectionMatrix();
+    // Aspect only changes on resize; recomputing the projection every frame is waste.
+    if (this.camera.aspect !== this.worldCamera.aspect) {
+      this.camera.aspect = this.worldCamera.aspect;
+      this.camera.updateProjectionMatrix();
+    }
 
     if (this.equipOffset > 0) {
       this.equipOffset = Math.max(0, this.equipOffset - dt * 1.4);

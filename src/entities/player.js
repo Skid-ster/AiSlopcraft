@@ -17,9 +17,16 @@ import {
 const W = 0.6;          // player width
 const H = 1.8;          // player height
 const EYE = 1.62;       // eye height
+const _raycastDir = new THREE.Vector3();
 
 function isLiquidWater(id) { return id === WATER || id === WATER_FLOW; }
 function isLiquidLava(id) { return id === LAVA || id === LAVA_FLOW; }
+
+const _rayAxes = [
+  [0, 0, 0, 0, 0],
+  [0, 0, 0, 0, 0],
+  [0, 0, 0, 0, 0],
+];
 
 function rayBoxIntersect(ox, oy, oz, dx, dy, dz, minX, minY, minZ, maxX, maxY, maxZ, maxDist) {
   let tMin = 0;
@@ -27,13 +34,11 @@ function rayBoxIntersect(ox, oy, oz, dx, dy, dz, minX, minY, minZ, maxX, maxY, m
   let hitAxis = -1;
   let hitSign = 0;
 
-  const axes = [
-    [ox, dx, minX, maxX, 0],
-    [oy, dy, minY, maxY, 1],
-    [oz, dz, minZ, maxZ, 2],
-  ];
+  _rayAxes[0][0] = ox; _rayAxes[0][1] = dx; _rayAxes[0][2] = minX; _rayAxes[0][3] = maxX; _rayAxes[0][4] = 0;
+  _rayAxes[1][0] = oy; _rayAxes[1][1] = dy; _rayAxes[1][2] = minY; _rayAxes[1][3] = maxY; _rayAxes[1][4] = 1;
+  _rayAxes[2][0] = oz; _rayAxes[2][1] = dz; _rayAxes[2][2] = minZ; _rayAxes[2][3] = maxZ; _rayAxes[2][4] = 2;
 
-  for (const [o, d, bMin, bMax, axis] of axes) {
+  for (const [o, d, bMin, bMax, axis] of _rayAxes) {
     if (Math.abs(d) < 1e-9) {
       if (o < bMin || o > bMax) return null;
     } else {
@@ -838,7 +843,7 @@ export class Player {
 
   // Raycast through blocks (DDA), returns {x,y,z, face:[dx,dy,dz], dist, block, bounds} or null
   raycast(world, maxDist = 5, opts = {}) {
-    const dir = new THREE.Vector3(
+    const dir = _raycastDir.set(
       -Math.sin(this.yaw) * Math.cos(this.pitch),
       Math.sin(this.pitch),
       -Math.cos(this.yaw) * Math.cos(this.pitch)
@@ -853,7 +858,7 @@ export class Player {
     let tMaxX = tDeltaX * (dir.x > 0 ? (x + 1 - origin.x) : (origin.x - x));
     let tMaxY = tDeltaY * (dir.y > 0 ? (y + 1 - origin.y) : (origin.y - y));
     let tMaxZ = tDeltaZ * (dir.z > 0 ? (z + 1 - origin.z) : (origin.z - z));
-    let face = [0, 0, 0];
+    const face = [0, 0, 0];
     let t = 0;
 
     while (t <= maxDist) {
@@ -894,13 +899,13 @@ export class Player {
       }
       if (tMaxX < tMaxY && tMaxX < tMaxZ) {
         x += stepX; t = tMaxX; tMaxX += tDeltaX;
-        face = [-stepX, 0, 0];
+        face[0] = -stepX; face[1] = 0; face[2] = 0;
       } else if (tMaxY < tMaxZ) {
         y += stepY; t = tMaxY; tMaxY += tDeltaY;
-        face = [0, -stepY, 0];
+        face[0] = 0; face[1] = -stepY; face[2] = 0;
       } else {
         z += stepZ; t = tMaxZ; tMaxZ += tDeltaZ;
-        face = [0, 0, -stepZ];
+        face[0] = 0; face[1] = 0; face[2] = -stepZ;
       }
     }
     return null;
