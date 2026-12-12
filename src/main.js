@@ -238,6 +238,11 @@ vehicles.load(dimensionCache[INITIAL_DIMENSION].vehicles);
 const remotePlayers = new Map();
 let applyingNetworkEdit = false;
 let networkStateTimer = 0;
+let lastSentPlayerState = null;
+let networkStateHeartbeat = 0;
+let furnaceUiClock = 0;
+let titleSurfaceY = null;
+let titleHeightTimer = 0;
 let networkItemTimer = 0;
 let networkVehicleTimer = 0;
 let sharedStateTimer = 0;
@@ -550,6 +555,7 @@ const game = {
     this.networkOffs?.forEach(off => off());
     this.networkOffs = [];
     this.networkRoom = { ...room };
+    lastSentPlayerState = null;
     this.onlineSession = true;
     this.hasJoinedRoom = true;
     this.multiplayerClient = client;
@@ -696,6 +702,7 @@ const game = {
       if (!this.networkRoom) return;
       const closedName = this.networkRoom.name;
       this.networkRoom = null;
+      lastSentPlayerState = null;
       this.networkOffs?.forEach(off => off()); this.networkOffs = [];
       void this.clearMultiplayerVisuals();
       player.gameMode = 'survival';
@@ -738,6 +745,7 @@ const game = {
     if (host) await client.closeRoom(); else await client.leave();
     client.disconnect(false);
     this.networkRoom = null;
+    lastSentPlayerState = null;
     this.multiplayerClient = null;
     await this.clearMultiplayerVisuals();
     player.gameMode = 'survival';
@@ -758,7 +766,7 @@ const game = {
   },
   publishVehicleState(vehicle, riding = false) {
     if (!this.networkRoom || !this.multiplayerClient || !vehicle) return;
-    const state = vehicles.serialize().find(item => item.uid === vehicle.networkId);
+    const state = vehicles.serializeOne(vehicle);
     if (state) this.multiplayerClient.send('vehicle:update', { vehicle: state, riding });
   },
   syncSharedState() {
@@ -1132,46 +1140,98 @@ function updateChunks(force = false, targetX = player.pos.x, targetZ = player.po
   }
 }
 
+function chunkInStreamingRange(cx, cz) {
+  const rd = game.renderDistance;
+  const pcx = lastCX ?? Math.floor(player.pos.x / CH);
+  const pcz = lastCZ ?? Math.floor(player.pos.z / CH);
+  const dx = cx - pcx, dz = cz - pcz;
+  if (dx * dx + dz * dz > (rd + 0.5) * (rd + 0.5)) return false;
+  if (world.edition === 'classic' && (cx < -8 || cx > 7 || cz < -8 || cz > 7)) return false;
+  return true;
+}
+
+// A chunk should only be meshed once its 3x3 neighbourhood is generated and
+// lit; otherwise boundary faces are skipped and the chunk is rebuilt again
+// (and shadows invalidated) as each neighbour streams in.
+function chunkNeighborsReady(cx, cz) {
+  for (let dz = -1; dz <= 1; dz++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      if (!dx && !dz) continue;
+      const nx = cx + dx, nz = cz + dz;
+      if (!chunkInStreamingRange(nx, nz)) continue; // view edge: no later neighbour will arrive
+      const n = world.getChunk(nx, nz);
+      if (!n || !n.generated || !n.lightingReady) return false;
+    }
+  }
+  return true;
+}
+
 function processChunkQueue(budget = performance.now() + 4) {
-  while (chunkQueue.length && performance.now() < budget) {
-    const [cx, cz] = chunkQueue.shift();
-    const chunk = world.generateChunk(cx, cz);
-    if (!chunk.meshes) {
-      const built = buildChunkMesh(world, chunk, atlasTex, waterTex, game.renderDistance);
+  if (!chunkQueue.length) return;
+  let built = false;
+  // Two passes per call: generate first, then mesh what became ready. This
+  // keeps one chunk's generation from spending the frame and lets a bigger
+  // one-off budget (portal travel) actually finish meshing too.
+  for (let pass = 0; pass < 2 && performance.now() < budget; pass++) {
+    const pending = [];
+    for (let i = 0; i < chunkQueue.length; i++) {
+      const [cx, cz] = chunkQueue[i];
+      if (performance.now() >= budget) {
+        for (let j = i; j < chunkQueue.length; j++) pending.push(chunkQueue[j]);
+        break;
+      }
+      const chunk = world.getChunk(cx, cz);
+      if (!chunk || !chunk.generated) {
+        // Generate now, mesh in a later pass so a single chunk can never spend
+        // the whole frame on generation+lighting+meshing at once.
+        world.generateChunk(cx, cz);
+        pending.push([cx, cz]);
+        continue;
+      }
+      if (chunk.meshes) continue;
+      if (!chunkNeighborsReady(cx, cz)) { pending.push([cx, cz]); continue; }
+      const builtMesh = buildChunkMesh(world, chunk, atlasTex, waterTex, game.renderDistance);
       const meshes = {};
-      const s = built.makeMesh(built.solid, solidMat);
-      const c = built.makeMesh(built.cutout, cutoutMat);
-      const w = built.makeMesh(built.water, waterMat);
+      const s = builtMesh.makeMesh(builtMesh.solid, solidMat);
+      const c = builtMesh.makeMesh(builtMesh.cutout, cutoutMat);
+      const w = builtMesh.makeMesh(builtMesh.water, waterMat);
       if (s) { s.layers.enable(1); scene.add(s); meshes.solid = s; }
       if (c) { c.layers.enable(1); scene.add(c); meshes.cutout = c; }
       if (w) { scene.add(w); meshes.water = w; }
       chunk.meshes = meshes;
       chunk.dirty = false;
-      lighting.invalidateShadows();
+      built = true;
     }
+    chunkQueue.length = 0;
+    for (const entry of pending) chunkQueue.push(entry);
   }
+  if (built) lighting.invalidateShadows();
 }
 
 function rebuildDirtyChunks(budget = performance.now() + 4) {
   let n = 0;
+  let rebuilt = false;
   for (const chunk of world.chunks.values()) {
     if (n >= 4 || performance.now() >= budget) break;
+    // Invisible ring chunks keep their dirty flag until the player gets closer.
+    if (!chunkInStreamingRange(chunk.cx, chunk.cz)) continue;
     if (chunk.dirty && chunk.generated && chunk.meshes) {
-      const built = buildChunkMesh(world, chunk, atlasTex, waterTex, game.renderDistance);
+      const builtMesh = buildChunkMesh(world, chunk, atlasTex, waterTex, game.renderDistance);
       const meshes = {};
-      const s = built.makeMesh(built.solid, solidMat);
-      const c = built.makeMesh(built.cutout, cutoutMat);
-      const w = built.makeMesh(built.water, waterMat);
+      const s = builtMesh.makeMesh(builtMesh.solid, solidMat);
+      const c = builtMesh.makeMesh(builtMesh.cutout, cutoutMat);
+      const w = builtMesh.makeMesh(builtMesh.water, waterMat);
       if (s) { s.layers.enable(1); scene.add(s); meshes.solid = s; }
       if (c) { c.layers.enable(1); scene.add(c); meshes.cutout = c; }
       if (w) { scene.add(w); meshes.water = w; }
       // buildChunkMesh already removed/disposed the previous meshes.
       chunk.meshes = meshes;
       chunk.dirty = false;
-      lighting.invalidateShadows();
+      rebuilt = true;
       n++;
     }
   }
+  if (rebuilt) lighting.invalidateShadows();
 }
 
 // ---- item entities (drops) ----
@@ -1317,6 +1377,7 @@ function updateXpOrbs(dt, allowPickup) {
 }
 
 let _itemTex = null;
+const _arrowLook = new THREE.Vector3();
 function itemTexFromCanvas(canvas) {
   if (!_itemTex) {
     _itemTex = new THREE.CanvasTexture(canvas);
@@ -1340,10 +1401,13 @@ function removeNetworkItem(uid) {
   item.mesh.material?.dispose?.();
 }
 
-function upsertNetworkItem(item) {
+function upsertNetworkItem(item, byUid) {
   if (!item || typeof item.uid !== 'string' || !Number.isInteger(item.id) || !Number.isFinite(item.count) || !Array.isArray(item.pos) || item.pos.length !== 3 || !item.pos.every(Number.isFinite)) return;
-  let entity = itemEntities.find(candidate => candidate.uid === item.uid);
-  if (!entity) entity = spawnItem(item.pos[0] - 0.5, item.pos[1] - 0.3, item.pos[2] - 0.5, item.id, item.count, item.damage || 0, item.uid, item.enchants || null);
+  let entity = byUid.get(item.uid) || itemEntities.find(candidate => candidate.uid === item.uid);
+  if (!entity) {
+    entity = spawnItem(item.pos[0] - 0.5, item.pos[1] - 0.3, item.pos[2] - 0.5, item.id, item.count, item.damage || 0, item.uid, item.enchants || null);
+    byUid.set(item.uid, entity);
+  }
   entity.count = item.count; entity.mesh.position.fromArray(item.pos);
   if (item.enchants) entity.enchants = cloneEnchants(item.enchants);
   entity.vy = Number.isFinite(item.vy) ? item.vy : 0;
@@ -1353,10 +1417,13 @@ function upsertNetworkItem(item) {
 function applyNetworkItems(items) {
   if (!Array.isArray(items)) return;
   const seen = new Set();
+  // One index for the whole snapshot: per-item linear finds are O(n*m).
+  const byUid = new Map();
+  for (const entity of itemEntities) if (entity.uid) byUid.set(entity.uid, entity);
   for (const item of items) {
     if (!item || typeof item.uid !== 'string' || !Number.isInteger(item.id) || !Number.isFinite(item.count) || !Array.isArray(item.pos) || item.pos.length !== 3 || !item.pos.every(Number.isFinite)) continue;
     seen.add(item.uid);
-    upsertNetworkItem(item);
+    upsertNetworkItem(item, byUid);
   }
   for (const item of [...itemEntities]) if (!seen.has(item.uid)) removeNetworkItem(item.uid);
 }
@@ -1469,7 +1536,8 @@ function updateItems(dt, allowPickup) {
       }
       it.mesh.rotation.y += dt * 1.6;
     }
-    lighting.refreshObject(it.mesh, world, it.mesh.position, 0);
+    it._lightTick = ((it._lightTick || 0) + 1) % 3;
+    if (it._lightTick === 0) lighting.refreshObject(it.mesh, world, it.mesh.position, 0);
 
     // pickup
     const dx = it.mesh.position.x - player.pos.x, dy = it.mesh.position.y - player.pos.y - 0.8, dz = it.mesh.position.z - player.pos.z;
@@ -1865,7 +1933,9 @@ function updateArrows(dt) {
     const gravity = (a.kind === 'fireball' || a.kind === 'blaze_bolt') ? 0 : 12;
     if (a.networkRemote) {
       a.age += dt; a.vel.y -= gravity * dt; a.mesh.position.addScaledVector(a.vel, dt);
-      a.mesh.lookAt(a.mesh.position.clone().add(a.vel)); lighting.refreshObject(a.mesh, world, a.mesh.position, 0);
+      a.mesh.lookAt(_arrowLook.copy(a.mesh.position).add(a.vel));
+      a._lightTick = ((a._lightTick || 0) + 1) % 3;
+      if (a._lightTick === 0) lighting.refreshObject(a.mesh, world, a.mesh.position, 0);
       if (a.age > 8) a.dead = true;
       continue;
     }
@@ -1954,8 +2024,9 @@ function updateArrows(dt) {
         }
       }
     }
-    a.mesh.lookAt(a.mesh.position.clone().add(a.vel));
-    lighting.refreshObject(a.mesh, world, a.mesh.position, 0);
+    a.mesh.lookAt(_arrowLook.copy(a.mesh.position).add(a.vel));
+    a._lightTick = ((a._lightTick || 0) + 1) % 3;
+    if (a._lightTick === 0) lighting.refreshObject(a.mesh, world, a.mesh.position, 0);
     if (a.age > 8) a.dead = true;
   }
   for (const a of arrows) {
@@ -2182,7 +2253,11 @@ function updateFurnaces(dt) {
       furnace.soundTimer = 0.75;
     }
   }
-  if (ui.mode === 'furnace') refreshFurnace();
+  if (ui.mode === 'furnace') {
+    // Redraw the open furnace panel at 10 Hz instead of rebuilding its DOM every frame.
+    furnaceUiClock += dt;
+    if (furnaceUiClock >= 0.1) { furnaceUiClock = 0; refreshFurnace(); }
+  }
 }
 
 function openFurnace(x, y, z) {
@@ -2574,7 +2649,7 @@ function frame() {
   requestAnimationFrame(frame);
   const now = performance.now();
   if (graphicsLost) { lastT = now; return; }
-  if (game.settings.maxFps && now - lastT < 1000 / game.settings.maxFps) return;
+  if (game.settings.maxFps && now - lastT < 1000 / game.settings.maxFps - 1) return;
   let dt = (now - lastT) / 1000;
   lastT = now;
   if (dt > 0.1) dt = 0.1;
@@ -2683,15 +2758,27 @@ function frame() {
       if (networked && game.multiplayerClient) {
         networkStateTimer -= dt;
         if (networkStateTimer <= 0) {
-          game.multiplayerClient.send('player:state', { state: {
+          const state = {
             x: player.pos.x, y: player.pos.y, z: player.pos.z, yaw: player.yaw, pitch: player.pitch, dead: player.dead,
-          } });
-          if (game.networkRoom.role === 'host') {
+          };
+          const last = lastSentPlayerState;
+          const changed = !last
+            || Math.abs(state.x - last.x) > 1e-3 || Math.abs(state.y - last.y) > 1e-3 || Math.abs(state.z - last.z) > 1e-3
+            || Math.abs(state.yaw - last.yaw) > 1e-2 || Math.abs(state.pitch - last.pitch) > 1e-2
+            || state.dead !== last.dead;
+          // Idle players still heartbeat once a second so late joiners get a pose.
+          networkStateHeartbeat = changed ? 0 : networkStateHeartbeat + 1;
+          if (changed || networkStateHeartbeat >= 8) {
+            game.multiplayerClient.send('player:state', { state });
+            lastSentPlayerState = state;
+            networkStateHeartbeat = 0;
+          }
+          if (game.networkRoom.role === 'host' && (game.networkRoom.players?.length || 0) > 1) {
             const mobStates = mobs.mobs.map(mob => {
               mob.networkId ||= globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
               return { uid: mob.networkId, type: mob.type, pos: mob.pos.toArray(), yaw: mob.yaw, hp: mob.hp, sheared: mob.sheared, fuse: mob.fuse };
             });
-            game.multiplayerClient.send('mob:snapshot', { mobs: mobStates });
+            if (mobStates.length) game.multiplayerClient.send('mob:snapshot', { mobs: mobStates });
           }
           networkStateTimer = 0.12;
         }
@@ -2724,7 +2811,7 @@ function frame() {
     }
 
     // A. Target selection wireframe
-    const hit = player.raycast(world, 5);
+    const hit = player.controlsActive && ui.mode === 'game' ? player.raycast(world, 5) : null;
     if (hit && player.controlsActive && ui.mode === 'game') {
       selectionWireframe.position.set(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5);
       selectionWireframe.visible = true;
@@ -2769,13 +2856,13 @@ function frame() {
 
     // hurt flash overlay
     const hurtOverlay = document.getElementById('hurt-overlay');
-    if (hurtOverlay) {
-      hurtOverlay.style.opacity = player.hurtTime > 0 ? 0.32 : 0;
-    }
+    const hurtOpacity = player.hurtTime > 0 ? '0.32' : '0';
+    if (hurtOverlay && hurtOverlay.style.opacity !== hurtOpacity) hurtOverlay.style.opacity = hurtOpacity;
 
     // Underwater tint and shortened fog accompany the oxygen bubbles in the HUD.
     const waterOverlay = document.getElementById('water-overlay');
-    if (waterOverlay) waterOverlay.style.opacity = underwater ? 0.32 : 0;
+    const waterOpacity = underwater ? '0.32' : '0';
+    if (waterOverlay && waterOverlay.style.opacity !== waterOpacity) waterOverlay.style.opacity = waterOpacity;
 
     // debug
     if (ui.showDebug && now - lastDebugUpdate >= 250) {
@@ -2801,7 +2888,10 @@ function frame() {
     }
 
     ui.update();
-    if (ui.hintEl) ui.hintEl.style.display = ui.mode === 'game' && !player.pointerLocked && !player.touchSupported ? 'block' : 'none';
+    if (ui.hintEl) {
+      const hintDisplay = ui.mode === 'game' && !player.pointerLocked && !player.touchSupported ? 'block' : 'none';
+      if (ui.hintEl.style.display !== hintDisplay) ui.hintEl.style.display = hintDisplay;
+    }
     if (player.dead && ui.mode !== 'death') {
       vehicles.dismount(player, true);
       if (!game.keepInventory) {
@@ -2816,12 +2906,14 @@ function frame() {
     }
   } else {
     // slow orbit for title screen
+    titleHeightTimer -= dt;
+    if (titleSurfaceY === null || titleHeightTimer <= 0) { titleSurfaceY = world.heightAt(8, 8); titleHeightTimer = 1; }
     camera.position.set(
       Math.cos(game.time * 0.08) * 12 + 8,
-      world.heightAt(8, 8) + 8,
+      titleSurfaceY + 8,
       Math.sin(game.time * 0.08) * 12 + 8
     );
-    camera.lookAt(8, world.heightAt(8, 8), 8);
+    camera.lookAt(8, titleSurfaceY, 8);
     sky.update(dt, camera.position, game.renderDistance, { dimension: world.dimension });
     if (!game.started) {
       // pregenerate spawn chunks for the title backdrop
@@ -2844,7 +2936,8 @@ function frame() {
     avatar.rightArm.rotation.x = swing;
     avatar.root.rotation.y = avatar.yaw;
     avatar.head.rotation.x = avatar.pitch;
-    lighting.refreshObject(avatar.root, world, avatar.root.position, 1.2);
+    avatar._lightTick = ((avatar._lightTick || 0) + 1) % 3;
+    if (avatar._lightTick === 0) lighting.refreshObject(avatar.root, world, avatar.root.position, 1.2);
   }
   ui.updateNetworkPanel();
 

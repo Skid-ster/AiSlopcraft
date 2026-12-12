@@ -304,8 +304,13 @@ export class ParticleManager {
       }
     }
 
-    this.mesh.instanceMatrix.needsUpdate = true;
-    if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
-    if (this.instanceLight) { this.instanceLight.needsUpdate = true; this.instanceEmission.needsUpdate = true; }
+    if (activeCount) {
+      this.mesh.instanceMatrix.needsUpdate = true;
+      if (this.mesh.instanceColor) {
+        if (this.mesh.instanceColor.usage !== THREE.DynamicDrawUsage) this.mesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
+        this.mesh.instanceColor.needsUpdate = true;
+      }
+      if (this.instanceLight) { this.instanceLight.needsUpdate = true; this.instanceEmission.needsUpdate = true; }
+    }
   }
 }

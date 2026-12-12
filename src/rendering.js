@@ -352,6 +352,9 @@ export class Lighting {
     this._forward = new THREE.Vector3();
     this._center = new THREE.Vector3();
     this._quantizedSun = new THREE.Vector3();
+    this._shadowRight = new THREE.Vector3();
+    this._shadowUp = new THREE.Vector3();
+    this._shadowClearColor = new THREE.Color();
   }
 
   invalidateShadows() {
@@ -431,9 +434,13 @@ export class Lighting {
 
   setObjectLight(root, sky, block) {
     root.traverse(object => {
-      const materials = Array.isArray(object.material) ? object.material : [object.material];
-      for (const material of materials) {
-        if (material?.uniforms?.uObjectLight) material.uniforms.uObjectLight.value.set(sky, block);
+      const material = object.material;
+      if (Array.isArray(material)) {
+        for (const m of material) {
+          if (m?.uniforms?.uObjectLight) m.uniforms.uObjectLight.value.set(sky, block);
+        }
+      } else if (material?.uniforms?.uObjectLight) {
+        material.uniforms.uObjectLight.value.set(sky, block);
       }
     });
   }
@@ -534,7 +541,10 @@ export class Lighting {
     ).normalize();
 
     const dirty = this.shadowDirty;
-    if (!force && !wasDisabled && !dirty && time - this.lastShadowTime < 0.08) return;
+    // A dirty shadow map (e.g. chunks streaming in) must not bypass the frame
+    // throttle entirely, or the depth pass runs every single frame while walking.
+    if (dirty && time - this.lastShadowTime < 0.1) return;
+    if (!force && !wasDisabled && !dirty && time - this.lastShadowTime < 0.12) return;
     camera.getWorldDirection(this._forward);
     const cameraMoved = this.lastShadowPosition.distanceToSquared(camera.position) > 0.25;
     const cameraTurned = this.lastShadowForward.distanceToSquared(this._forward) > 0.015;
@@ -555,8 +565,8 @@ export class Lighting {
     // Snap the light-space camera to exact shadow texels to prevent edge crawl when moving.
     const texelWorldSize = (this.shadowCamera.right - this.shadowCamera.left) / this.shadowSize;
     const matrix = this.shadowCamera.matrixWorld.elements;
-    const right = new THREE.Vector3(matrix[0], matrix[1], matrix[2]);
-    const up = new THREE.Vector3(matrix[4], matrix[5], matrix[6]);
+    const right = this._shadowRight.set(matrix[0], matrix[1], matrix[2]);
+    const up = this._shadowUp.set(matrix[4], matrix[5], matrix[6]);
     const snapAxis = axis => {
       const offset = this._center.dot(axis);
       return Math.round(offset / texelWorldSize) * texelWorldSize - offset;
@@ -573,7 +583,7 @@ export class Lighting {
     const target = renderer.getRenderTarget();
     const override = scene.overrideMaterial;
     const autoClear = renderer.autoClear;
-    const clearColor = renderer.getClearColor(new THREE.Color());
+    const clearColor = renderer.getClearColor(this._shadowClearColor);
     const clearAlpha = renderer.getClearAlpha();
     try {
       scene.overrideMaterial = this.depthMaterial;
@@ -581,6 +591,7 @@ export class Lighting {
       renderer.setClearColor(0xffffff, 1);
       renderer.setRenderTarget(this.shadowTarget);
       renderer.clear(true, true, false);
+      renderer.autoClear = false;
       renderer.render(scene, this.shadowCamera);
     } finally {
       renderer.setRenderTarget(target);

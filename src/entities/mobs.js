@@ -210,6 +210,19 @@ export function isDaylight(timeOfDay) {
   return elevation > 0.04;
 }
 
+const TINT_COLORS = new Map();
+function tintColorFor(hex) {
+  let color = TINT_COLORS.get(hex);
+  if (!color) TINT_COLORS.set(hex, color = new THREE.Color(hex));
+  return color;
+}
+
+const _rayOrigin = new THREE.Vector3();
+const _rayDir = new THREE.Vector3();
+const _ray = new THREE.Ray();
+const _hitPoint = new THREE.Vector3();
+const _box = new THREE.Box3();
+
 export function hasDirectSky(world, x, y, z) {
   const bx = Math.floor(x), bz = Math.floor(z);
   for (let by = Math.max(0, Math.floor(y)); by < (world.height ?? WORLD_H); by++) {
@@ -510,7 +523,13 @@ export class Mob {
     } else if (this.def.fireImmune) {
       this.fireSeconds = 0;
     }
-    this.burning = (!this.def.fireImmune && this.fireSeconds > 0) || canMobBurnInSun(this, world, timeOfDay);
+    this._sunTick = (this._sunTick ?? 0) - dt;
+    if (this._sunTick <= 0) {
+      this._sunBurn = canMobBurnInSun(this, world, timeOfDay);
+      // Stagger re-checks by position so all mobs never scan the sky on one frame.
+      this._sunTick = 0.5 + (((Math.floor(this.pos.x) + Math.floor(this.pos.z)) % 5 + 5) % 5) * 0.1;
+    }
+    this.burning = (!this.def.fireImmune && this.fireSeconds > 0) || this._sunBurn;
     if (this.burning) {
       this.burnTick -= dt;
       this.burnParticleTimer -= dt;
@@ -689,18 +708,24 @@ export class Mob {
 
   updateColor(timeOfDay = 0.5) {
     const flashing = this.type === 'creeper' && this.fuse > 0 && Math.floor(this.fuse * 10) % 2 === 0;
-    let tint = this.hurtTime > 0 ? 0xff5555 : flashing ? 0xffffff : null;
+    const tint = this.hurtTime > 0 ? 0xff5555 : flashing ? 0xffffff : null;
     // Simple day/night shading for mobs (no scene lights): darken at night.
     const daylight = timeOfDay > 0.22 && timeOfDay < 0.78;
     const brightness = daylight ? 1 : 0.5;
+    // Re-tinting every material every frame is pure churn: only the tint and
+    // the day/night brightness can change, and they change rarely.
+    const signature = `${tint ?? 'none'}|${brightness}`;
+    if (this._colorSignature === signature) return;
+    this._colorSignature = signature;
+    const tintColor = tint === null ? null : tintColorFor(tint);
     this.group.traverse(object => {
       if (!object.material) return;
       const materials = Array.isArray(object.material) ? object.material : [object.material];
       for (const material of materials) {
         if (material.uniforms?.uTint) {
-          const base = material.userData.baseTint || new THREE.Color(1, 1, 1);
+          const base = material.userData.baseTint || (material.userData.baseTint = new THREE.Color(1, 1, 1));
           material.uniforms.uTint.value.copy(base);
-          if (tint) material.uniforms.uTint.value.lerp(new THREE.Color(tint), 0.72);
+          if (tintColor) material.uniforms.uTint.value.lerp(tintColor, 0.72);
         } else if (material.color) {
           if (material.userData.baseColor === undefined) material.userData.baseColor = material.color.getHex();
           material.color.setHex(tint ?? material.userData.baseColor);
@@ -912,7 +937,10 @@ export class MobManager {
         if (nextDistance < distance) { target = candidate; distance = nextDistance; }
       }
       mob.update(dt, this.world, target, this.mobs, effects, audio, timeOfDay, this.difficulty);
-      this.lighting?.refreshObject(mob.group, this.world, mob.pos, mob.def.h * 0.65);
+      // Re-lighting is smoothed anyway; refreshing every mob every frame is
+      // 16+ world lookups plus a material traverse each. Round-robin instead.
+      mob._lightTick = ((mob._lightTick || 0) + 1) % 3;
+      if (mob._lightTick === 0) this.lighting?.refreshObject(mob.group, this.world, mob.pos, mob.def.h * 0.65);
       if (mob.dead) {
         this.group.remove(mob.group);
         if (effects?.dropMobLoot) effects.dropMobLoot(mob);
@@ -920,29 +948,34 @@ export class MobManager {
         mob.dispose();
       }
     }
-    this.mobs = this.mobs.filter(mob => !mob.dead);
+    let write = 0;
+    for (let read = 0; read < this.mobs.length; read++) {
+      const mob = this.mobs[read];
+      if (!mob.dead) this.mobs[write++] = mob;
+    }
+    this.mobs.length = write;
   }
 
   raycastTarget(player, maxDistance = 3.5) {
-    const origin = player.camera?.position?.clone() || player.pos.clone().add(new THREE.Vector3(0, 1.62, 0));
-    const direction = new THREE.Vector3(
+    const origin = player.camera?.position ?? _rayOrigin.copy(player.pos).setY(player.pos.y + 1.62);
+    _rayDir.set(
       -Math.sin(player.yaw) * Math.cos(player.pitch || 0),
       Math.sin(player.pitch || 0),
       -Math.cos(player.yaw) * Math.cos(player.pitch || 0),
     ).normalize();
-    const ray = new THREE.Ray(origin, direction);
-    const hitPoint = new THREE.Vector3();
+    _ray.set(origin, _rayDir);
     let nearest = null;
     let nearestDistance = maxDistance;
 
     for (const mob of this.mobs) {
       if (mob.dead) continue;
       const half = mob.def.w / 2;
-      const box = new THREE.Box3(
-        new THREE.Vector3(mob.pos.x - half, mob.pos.y, mob.pos.z - half),
-        new THREE.Vector3(mob.pos.x + half, mob.pos.y + mob.def.h, mob.pos.z + half),
-      );
-      const hit = ray.intersectBox(box, hitPoint);
+      // Cheap broad-phase before building the box.
+      const reach = maxDistance + Math.hypot(half, mob.def.h);
+      if (origin.distanceToSquared(mob.pos) > reach * reach) continue;
+      _box.min.set(mob.pos.x - half, mob.pos.y, mob.pos.z - half);
+      _box.max.set(mob.pos.x + half, mob.pos.y + mob.def.h, mob.pos.z + half);
+      const hit = _ray.intersectBox(_box, _hitPoint);
       if (!hit) continue;
       const distance = origin.distanceTo(hit);
       if (distance < nearestDistance) {
@@ -960,13 +993,16 @@ export class MobManager {
   applyNetworkSnapshot(snapshot, effects = null) {
     if (!Array.isArray(snapshot)) return;
     const incoming = new Set();
+    const byUid = new Map();
+    for (const mob of this.mobs) if (mob.networkId) byUid.set(mob.networkId, mob);
     for (const state of snapshot) {
       if (!state || typeof state.uid !== 'string' || !MOB_DEFS[state.type] || !Array.isArray(state.pos) || state.pos.length !== 3 || !state.pos.every(Number.isFinite)) continue;
       incoming.add(state.uid);
-      let mob = this.mobs.find(candidate => candidate.networkId === state.uid);
+      let mob = byUid.get(state.uid);
       if (!mob) {
         mob = this.add(state.type, ...state.pos);
         mob.networkId = state.uid;
+        byUid.set(state.uid, mob);
       }
       mob.pos.set(...state.pos);
       mob.group.position.copy(mob.pos);
@@ -977,14 +1013,18 @@ export class MobManager {
       else mob.sheared = !!state.sheared;
       mob.fuse = Number.isFinite(state.fuse) ? state.fuse : -1;
     }
-    for (const mob of [...this.mobs]) {
+    let write = 0;
+    for (let read = 0; read < this.mobs.length; read++) {
+      const mob = this.mobs[read];
       if (mob.networkId && !incoming.has(mob.networkId)) {
         this.group.remove(mob.group);
         this.lighting?.forget(mob.group);
         mob.dispose();
-        this.mobs.splice(this.mobs.indexOf(mob), 1);
+        continue;
       }
+      this.mobs[write++] = mob;
     }
+    this.mobs.length = write;
   }
 
   attack(player, heldId, audio, maxDistance = 3.5, networkAttack = null) {

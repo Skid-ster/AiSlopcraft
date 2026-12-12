@@ -6,11 +6,22 @@ const MODERN_PREFIX = 'aislopcraft:world-v2:'; // Outside the legacy client's ke
 
 export function createWorldSaveStore(storage) {
   const has = id => [PREFIX, MODERN_PREFIX].some(prefix => safeStorageGet(storage, prefix + id) != null);
+  // Parsing a multi-MB save is expensive and `write` re-reads the record it
+  // just wrote. Cache the last few normalized saves by their raw string.
+  const parseCache = new Map();
   const parse = (raw, id) => {
-    try {
-      const save = normalizeWorldSave(JSON.parse(raw ?? 'null'));
-      return save?.worldId === id ? save : null;
-    } catch { return null; }
+    if (raw == null) return null;
+    let save;
+    if (parseCache.has(raw)) {
+      save = parseCache.get(raw);
+    } else {
+      try {
+        save = normalizeWorldSave(JSON.parse(raw));
+      } catch { save = null; }
+      if (parseCache.size >= 4) parseCache.clear();
+      parseCache.set(raw, save);
+    }
+    return save?.worldId === id ? save : null;
   };
   const records = id => {
     const oldKey = PREFIX + id, modernKey = MODERN_PREFIX + id;
@@ -50,7 +61,10 @@ export function createWorldSaveStore(storage) {
     if (currentRaw != null && (current?.version !== save.version || current.seed !== save.seed)) {
       throw new Error('The save key holds a different or unreadable world. Its data is protected.');
     }
-    storage.setItem(legacy ? entry.oldKey : entry.modernKey, JSON.stringify(save));
+    const serialized = JSON.stringify(save);
+    storage.setItem(legacy ? entry.oldKey : entry.modernKey, serialized);
+    if (parseCache.size >= 4) parseCache.clear();
+    parseCache.set(serialized, save);
     // Remove a development source only after successfully saving its replacement.
     if (!legacy && entry.old?.version === save.version && entry.old.seed === save.seed && (entry.modernRaw == null || entry.modernRaw === entry.oldRaw)) {
       try { if (storage.getItem(entry.oldKey) === entry.oldRaw) storage.removeItem(entry.oldKey); } catch { /* Keep the recovery copy. */ }

@@ -894,6 +894,10 @@ export function buildChunkMesh(world, chunk, atlasTexture, waterTexture, renderD
     g.computeBoundingSphere();
     const mesh = new THREE.Mesh(g, material);
     mesh.position.set(wx0, 0, wz0);
+    // Chunk meshes never move; freezing their matrix removes them from the
+    // per-frame scene-graph matrix update (hundreds of objects at high view distance).
+    mesh.updateMatrix();
+    mesh.matrixAutoUpdate = false;
     mesh.frustumCulled = true;
     mesh.userData.isChunk = true;
     return mesh;
